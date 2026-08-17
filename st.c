@@ -44,6 +44,13 @@
 #define ISCONTROLC0(c)		(BETWEEN(c, 0, 0x1f) || (c) == '\177')
 #define ISCONTROLC1(c)		(BETWEEN(c, 0x80, 0x9f))
 #define ISCONTROL(c)		(ISCONTROLC0(c) || ISCONTROLC1(c))
+/*
+ * Bytes that end a DCS string.  Must stay in sync with the terminator test at
+ * the top of tputc(), because twrite() uses it to decide how much of the input
+ * it may hand to the sixel parser in one piece.
+ */
+#define ISSTRTERM(c)		((c) == '\a' || (c) == 030 || (c) == 032 || \
+				 (c) == 033 || ISCONTROLC1(c))
 #define ISDELIM(u)		(utf8strchr(worddelimiters, u) != NULL)
 
 /* constants */
@@ -156,6 +163,7 @@ static void tputc(Rune);
 static void treset(void);
 static void tscrollup(int, int, int);
 static void tscrolldown(int, int, int);
+static void delete_image_region(int, int);
 static void tsetattr(int *, int);
 static void tsetchar(Rune, Glyph *, int, int);
 static void tsetdirt(int, int);
@@ -983,11 +991,6 @@ scroll_images(int n) {
 	ImageList *im;
 	int tmp;
 
-	/* maximum sixel distance in lines from current view before
-	 * deallocation 
-	 * TODO: should be in config.h */
-	int max_sixel_distance = 10000;
-
 	for (im = term.images; im; im = im->next) {
 		im->y += n;
 
@@ -995,10 +998,28 @@ scroll_images(int n) {
 		 * draw distance, and should therefore be deleted */
 		tmp = im->y;
 		if (tmp < 0) { tmp = tmp * -1; }
-		if (tmp > max_sixel_distance) {
-			dprintf("im@0x%08x exceeded maximum distance\n");
+		if (tmp > sixelmaxdistance) {
+			dprintf("im@%p exceeded maximum distance\n", (void *)im);
 			im->should_delete = 1;
 		}
+	}
+}
+
+/*
+ * Mark every image overlapping the row range [y1, y2] (screen coordinates)
+ * for deletion.  Used by ED so that `clear` no longer nukes every single
+ * sixel in the scrollback -- it only erases what is actually on screen.
+ */
+void
+delete_image_region(int y1, int y2)
+{
+	ImageList *im;
+	int rows;
+
+	for (im = term.images; im; im = im->next) {
+		rows = (im->height + win.ch - 1) / win.ch;
+		if (im->y + rows > y1 && im->y <= y2)
+			im->should_delete = 1;
 	}
 }
 
@@ -1156,8 +1177,6 @@ tscrollup(int orig, int n, int copyhist)
 void
 selscroll(int orig, int n)
 {
-	ImageList *im;
-
 	if (sel.ob.x == -1)
 		return;
 
@@ -1295,7 +1314,6 @@ tclearregion(int x1, int y1, int x2, int y2)
 
 	int x, y, temp;
 	Glyph *gp;
-	ImageList *im;
 
 	if (x1 > x2)
 		temp = x1, x1 = x2, x2 = temp;
@@ -1567,6 +1585,12 @@ tsetmode(int priv, int set, int *args, int narg)
 			case 19: /* DECPEX -- Printer extent (IGNORED) */
 			case 42: /* DECNRCM -- National characters (IGNORED) */
 			case 12: /* att610 -- Start blinking cursor (IGNORED) */
+			case 80: /* DECSDM -- Sixel Display Mode.  We always
+				    scroll, which is what every sixel program
+				    assumes; accept the mode so probing it does
+				    not spam erresc. */
+			case 8452: /* leave cursor to the right of a sixel
+				      (IGNORED) */
 				break;
 			case 25: /* DECTCEM -- Text Cursor Enable Mode */
 				xsetmode(!set, MODE_HIDE);
@@ -1683,6 +1707,163 @@ dcshandle(void)
 	}
 }
 
+/*
+ * XTSMGRAPHICS -- CSI ? Pi ; Pa ; Pv S
+ *
+ * Reply is CSI ? Pi ; Ps ; Pv [ ; Pv2 ] S with
+ * Ps = 0 success, 1 bad Pi, 2 bad Pa, 3 failure.
+ */
+void
+tsmgraphics(void)
+{
+	char buf[64];
+	int len, pi, pa, pv;
+
+	pi = csiescseq.arg[0];
+	pa = (csiescseq.narg > 1) ? csiescseq.arg[1] : 0;
+	pv = (csiescseq.narg > 2) ? csiescseq.arg[2] : 0;
+
+	switch (pi) {
+	case 1: /* colour registers */
+		switch (pa) {
+		case 2: /* reset to default */
+			sixelcolorregisters = 256;
+			/* FALLTHROUGH */
+		case 1: /* read current */
+			len = snprintf(buf, sizeof buf, "\033[?1;0;%dS",
+					sixelcolorregisters);
+			break;
+		case 3: /* set to Pv */
+			if (pv < 2 || pv > DECSIXEL_PALETTE_MAX) {
+				len = snprintf(buf, sizeof buf, "\033[?1;3;%dS",
+						sixelcolorregisters);
+				break;
+			}
+			sixelcolorregisters = pv;
+			len = snprintf(buf, sizeof buf, "\033[?1;0;%dS",
+					sixelcolorregisters);
+			break;
+		case 4: /* read maximum */
+			len = snprintf(buf, sizeof buf, "\033[?1;0;%dS",
+					DECSIXEL_PALETTE_MAX);
+			break;
+		default:
+			len = snprintf(buf, sizeof buf, "\033[?1;2;0S");
+			break;
+		}
+		break;
+	case 2: /* sixel graphics geometry */
+		switch (pa) {
+		case 1: /* read current */
+		case 2: /* reset to default */
+			/*
+			 * Report what we can genuinely paint: the text area,
+			 * clamped to the parser's own limits.  The previous
+			 * code had no XTSMGRAPHICS at all, so lsix fell back
+			 * to CSI 14 t, which answered a hard-coded 720 px and
+			 * laid out its montage for the wrong screen width.
+			 */
+			len = snprintf(buf, sizeof buf, "\033[?2;0;%d;%dS",
+					MIN(term.col * win.cw, DECSIXEL_WIDTH_MAX),
+					MIN(term.row * win.ch, DECSIXEL_HEIGHT_MAX));
+			break;
+		case 3: /* set -- geometry follows the window, refuse */
+			len = snprintf(buf, sizeof buf, "\033[?2;3;0S");
+			break;
+		case 4: /* read maximum */
+			len = snprintf(buf, sizeof buf, "\033[?2;0;%d;%dS",
+					DECSIXEL_WIDTH_MAX, DECSIXEL_HEIGHT_MAX);
+			break;
+		default:
+			len = snprintf(buf, sizeof buf, "\033[?2;2;0S");
+			break;
+		}
+		break;
+	default: /* 3 = ReGIS, and anything else */
+		len = snprintf(buf, sizeof buf, "\033[?%d;1;0S", pi);
+		break;
+	}
+
+	if (len > 0)
+		ttywrite(buf, len, 0);
+}
+
+/* DECRQM -- CSI ? Ps $ p : report the state of a private mode */
+void
+tdecrqm(void)
+{
+	char buf[32];
+	int len, ps, state;
+
+	ps = csiescseq.arg[0];
+
+	/* 0 = not recognised, 1 = set, 2 = reset, 3/4 = permanently so */
+	switch (ps) {
+	case 1:    state = IS_SET(MODE_APPCURSOR)   ? 1 : 2; break;
+	case 5:    state = IS_SET(MODE_REVERSE)     ? 1 : 2; break;
+	case 6:    state = (term.c.state & CURSOR_ORIGIN) ? 1 : 2; break;
+	case 7:    state = IS_SET(MODE_WRAP)        ? 1 : 2; break;
+	case 25:   state = IS_SET(MODE_HIDE)        ? 2 : 1; break;
+	case 80:   state = 1; break; /* DECSDM, sixel scrolling: always on */
+	case 1000: state = IS_SET(MODE_MOUSEBTN)    ? 1 : 2; break;
+	case 1002: state = IS_SET(MODE_MOUSEMOTION) ? 1 : 2; break;
+	case 1003: state = IS_SET(MODE_MOUSEMANY)   ? 1 : 2; break;
+	case 1004: state = IS_SET(MODE_FOCUS)       ? 1 : 2; break;
+	case 1006: state = IS_SET(MODE_MOUSESGR)    ? 1 : 2; break;
+	case 1049:
+	case 47:
+	case 1047: state = IS_SET(MODE_ALTSCREEN)   ? 1 : 2; break;
+	case 2004: state = IS_SET(MODE_BRCKTPASTE)  ? 1 : 2; break;
+	default:   state = 0; break;
+	}
+
+	len = snprintf(buf, sizeof buf, "\033[?%d;%d$y", ps, state);
+	if (len > 0)
+		ttywrite(buf, len, 0);
+}
+
+/* dtterm window operations -- CSI Ps ; ... t */
+void
+twindowops(void)
+{
+	char buf[64];
+	int len = 0;
+
+	switch (csiescseq.arg[0]) {
+	case 11: /* report window state: non-iconified */
+		len = snprintf(buf, sizeof buf, "\033[1t");
+		break;
+	case 13: /* report window position */
+		len = snprintf(buf, sizeof buf, "\033[3;%d;%dt", xw.l, xw.t);
+		break;
+	case 14: /* report text area size in pixels */
+		len = snprintf(buf, sizeof buf, "\033[4;%d;%dt",
+				term.row * win.ch, term.col * win.cw);
+		break;
+	case 15: /* report screen size in pixels */
+		len = snprintf(buf, sizeof buf, "\033[5;%d;%dt", win.h, win.w);
+		break;
+	case 16: /* report cell size in pixels */
+		len = snprintf(buf, sizeof buf, "\033[6;%d;%dt",
+				win.ch, win.cw);
+		break;
+	case 18: /* report text area size in characters */
+		len = snprintf(buf, sizeof buf, "\033[8;%d;%dt",
+				term.row, term.col);
+		break;
+	case 19: /* report screen size in characters */
+		len = snprintf(buf, sizeof buf, "\033[9;%d;%dt",
+				term.row, term.col);
+		break;
+	default:
+		/* resize/move/raise/lower requests are deliberately ignored */
+		break;
+	}
+
+	if (len > 0)
+		ttywrite(buf, len, 0);
+}
+
 void
 csihandle(void)
 {
@@ -1778,16 +1959,9 @@ csihandle(void)
 		tputtab(csiescseq.arg[0]);
 		break;
 	case 'J': /* ED -- Clear screen */
-
-		/* purge sixels */
-		/* TODO: kinda gross, should probably make this only purge
-		 * visible sixels */
-		for (im = term.images; im; im = im->next) {
-			im->should_delete = 1;
-		}
-
 		switch (csiescseq.arg[0]) {
 		case 0: /* below */
+			delete_image_region(term.c.y, term.row-1);
 			tclearregion(term.c.x, term.c.y, term.col-1, term.c.y);
 			if (term.c.y < term.row-1) {
 				tclearregion(0, term.c.y+1, term.col-1,
@@ -1795,11 +1969,18 @@ csihandle(void)
 			}
 			break;
 		case 1: /* above */
+			delete_image_region(0, term.c.y);
 			if (term.c.y > 1)
 				tclearregion(0, 0, term.col-1, term.c.y-1);
 			tclearregion(0, term.c.y, term.c.x, term.c.y);
 			break;
 		case 2: /* all */
+			delete_image_region(0, term.row-1);
+			tclearregion(0, 0, term.col-1, term.row-1);
+			break;
+		case 3: /* all, including the scrollback */
+			for (im = term.images; im; im = im->next)
+				im->should_delete = 1;
 			tclearregion(0, 0, term.col-1, term.row-1);
 			break;
 		default:
@@ -1820,7 +2001,23 @@ csihandle(void)
 			break;
 		}
 		break;
-	case 'S': /* SU -- Scroll <n> line up */
+	case 'S':
+		if (csiescseq.priv) {
+			/*
+			 * XTSMGRAPHICS -- CSI ? Pi ; Pa ; Pv S
+			 *
+			 * Without this the private form fell through to SU
+			 * below, so lsix's capability probes literally
+			 * scrolled the screen and then timed out waiting for
+			 * a reply.
+			 *
+			 * Pi: 1 = colour registers, 2 = sixel geometry
+			 * Pa: 1 = read, 2 = reset, 3 = set, 4 = read maximum
+			 */
+			tsmgraphics();
+			break;
+		}
+		/* SU -- Scroll <n> line up */
 		DEFAULT(csiescseq.arg[0], 1);
 		tscrollup(term.top, csiescseq.arg[0], 1);
 		break;
@@ -1885,16 +2082,36 @@ csihandle(void)
 	case 'u': /* DECRC -- Restore cursor position (ANSI.SYS) */
 		tcursor(CURSOR_LOAD);
 		break;
-	case 't':
-		dprintf("CSI t\n");
-		/* TODO should probably not be hard-coded */
-		ttywrite(";420;720t", 10, 1);
+	case 't': /* XTWINOPS -- dtterm window manipulation */
+		/*
+		 * The old reply was ";420;720t": no CSI introducer, a trailing
+		 * NUL written into the tty, the same numbers for every request
+		 * regardless of Ps, and hard-coded to a 720 px wide window.
+		 * That is where lsix got its wrong montage geometry from.
+		 */
+		twindowops();
 		break;
 	case ' ':
 		switch (csiescseq.mode[1]) {
 		case 'q': /* DECSCUSR -- Set Cursor Style */
 			if (xsetcursor(csiescseq.arg[0]))
 				goto unknown;
+			break;
+		default:
+			goto unknown;
+		}
+		break;
+	case '$':
+		switch (csiescseq.mode[1]) {
+		case 'p': /* DECRQM -- Request Mode */
+			if (csiescseq.priv) {
+				tdecrqm();
+			} else {
+				/* ANSI modes: report "not recognised" */
+				len = snprintf(buf, sizeof buf, "\033[%d;0$y",
+						csiescseq.arg[0]);
+				ttywrite(buf, len, 0);
+			}
 			break;
 		default:
 			goto unknown;
@@ -1937,9 +2154,10 @@ void
 strhandle(void)
 {
 	char *p = NULL;
+	char colbuf[64];
 	int j, narg, par;
 	ImageList *new_image;
-	int i;
+	int i, ix, cols, rows;
 
 	term.esc &= ~(ESC_STR_END|ESC_STR);
 	strparse();
@@ -1984,14 +2202,39 @@ strhandle(void)
 				redraw();
 			}
 			return;
-		case 11:
-			dprintf("caught OSC 11\n");
-			ttywrite("11;rgb:ffff/ffff/ffff", 21, 1);
-			return;
+		case 10: /* foreground colour */
+		case 11: /* background colour */
+			if (narg < 2)
+				break;
+			j = (par == 10) ? defaultfg : defaultbg;
+			p = strescseq.args[1];
+			if (!strcmp(p, "?")) {
+				unsigned char r, g, b;
 
-		case 10:
-			dprintf("caught OSC 10\n");
-			ttywrite("10;rgb:0000/0000/0000", 21, 1);
+				if (xgetcolor(j, &r, &g, &b))
+					break;
+				/*
+				 * Answer with the colour we are actually
+				 * using, wrapped in OSC ... ST.  The previous
+				 * reply was a bare "11;rgb:ffff/ffff/ffff":
+				 * no introducer, no terminator, and a fixed
+				 * white/black pair regardless of the real
+				 * palette.  Programs that query the palette
+				 * (lsix does, to match its montage background
+				 * to the terminal) waited out their whole
+				 * timeout for a ST that never arrived, then
+				 * drew on the wrong background.
+				 */
+				i = snprintf(colbuf, sizeof colbuf,
+						"\033]%d;rgb:%02x%02x/%02x%02x/%02x%02x\033\\",
+						par, r, r, g, g, b, b);
+				if (i > 0)
+					ttywrite(colbuf, i, 0);
+			} else if (xsetcolorname(j, p)) {
+				fprintf(stderr, "erresc: invalid color %s\n", p);
+			} else {
+				redraw();
+			}
 			return;
 		}
 		break;
@@ -2002,19 +2245,44 @@ strhandle(void)
 
 		if (IS_SET(MODE_SIXEL)) {
 			term.mode &= ~MODE_SIXEL;
+
 			new_image = malloc(sizeof(ImageList));
-			memset(new_image, 0, sizeof(ImageList));
-			new_image->x = term.c.x;
-			new_image->y = term.c.y;
-			new_image->width = sixel_st.image.width;
-			new_image->height = sixel_st.image.height;
-			new_image->pixels = malloc(new_image->width * new_image->height * 4);
-			if (sixel_parser_finalize(&sixel_st, new_image->pixels) != 0) {
-				perror("sixel_parser_finalize() failed");
+			if (!new_image) {
 				sixel_parser_deinit(&sixel_st);
 				return;
 			}
+			memset(new_image, 0, sizeof(ImageList));
+			ix = new_image->x = term.c.x;
+			new_image->y = term.c.y;
+
+			/*
+			 * The buffer has to be sized from the parser's scratch
+			 * image, but sixel_parser_finalize() may shrink that
+			 * image down to the area that was actually painted.
+			 * The old code cached width/height *before* calling it,
+			 * so xfinishdraw() later built an XImage whose
+			 * bytes_per_line came from the pre-shrink stride while
+			 * the data used the post-shrink one -- which is what
+			 * sheared and mis-sized the picture.  Allocate from the
+			 * old size, record the new one.
+			 */
+			new_image->pixels = malloc((size_t)sixel_st.image.width *
+					sixel_st.image.height * 4);
+			if (!new_image->pixels ||
+			    sixel_parser_finalize(&sixel_st, new_image->pixels) != 0) {
+				perror("sixel_parser_finalize() failed");
+				free(new_image->pixels);
+				free(new_image);
+				sixel_parser_deinit(&sixel_st);
+				return;
+			}
+			new_image->width = sixel_st.image.width;
+			new_image->height = sixel_st.image.height;
 			sixel_parser_deinit(&sixel_st);
+
+			cols = (new_image->width + win.cw - 1) / win.cw;
+			rows = (new_image->height + win.ch - 1) / win.ch;
+
 			if (term.images) {
 				ImageList *im;
 				for (im = term.images; im->next;)
@@ -2024,10 +2292,18 @@ strhandle(void)
 			} else {
 				term.images = new_image;
 			}
-			for (i = 0; i < (sixel_st.image.height + win.ch-1)/win.ch; ++i) {
+
+			for (i = 0; i < rows; ++i) {
 				int x;
-				tclearregion(term.c.x, term.c.y, term.c.x+(sixel_st.image.width+win.cw-1)/win.cw, term.c.y);
-				for (x = term.c.x; x < MIN(term.col, term.c.x+(sixel_st.image.width+win.cw-1)/win.cw); x++)
+				/*
+				 * Clear starting from the image's own column,
+				 * not term.c.x -- tnewline() resets that to 0
+				 * after the first row, so an image placed at a
+				 * non-zero column used to wipe the text to its
+				 * left on every row but the first.
+				 */
+				tclearregion(ix, term.c.y, ix + cols - 1, term.c.y);
+				for (x = ix; x < MIN(term.col, ix + cols); x++)
 					term.line[term.c.y][x].mode |= ATTR_SIXEL;
 				tnewline(1);
 			}
@@ -2679,6 +2955,29 @@ twrite(const char *buf, int buflen, int show_ctrl)
 	int n;
 
 	for (n = 0; n < buflen; n += charsize) {
+		/*
+		 * Fast path for DECSIXEL bodies.  One montage row out of lsix
+		 * is a few hundred kilobytes of printable sixel data, and the
+		 * generic path below dragged every single byte through
+		 * utf8encode() and wcwidth() inside tputc() only to hand it to
+		 * sixel_parser_parse() one byte at a time.  Find the run up to
+		 * the next string terminator and parse it in one call.
+		 */
+		if (IS_SET(MODE_SIXEL) && (term.esc & ESC_STR) && !show_ctrl) {
+			int run = 0;
+
+			while (n + run < buflen &&
+			       !ISSTRTERM((uchar)buf[n + run]))
+				run++;
+			if (run > 0) {
+				if (sixel_parser_parse(&sixel_st,
+				        (unsigned char *)buf + n, run) != 0)
+					perror("sixel_parser_parse() failed");
+				charsize = run;
+				continue;
+			}
+		}
+
 		if (IS_SET(MODE_UTF8) && !IS_SET(MODE_SIXEL)) {
 			/* process a complete utf8 char */
 			charsize = utf8decode(buf + n, &u, buflen - n);

@@ -683,6 +683,19 @@ xloadcols(void)
 }
 
 int
+xgetcolor(int x, unsigned char *r, unsigned char *g, unsigned char *b)
+{
+	if (!BETWEEN(x, 0, dc.collen - 1))
+		return 1;
+
+	*r = dc.col[x].color.red >> 8;
+	*g = dc.col[x].color.green >> 8;
+	*b = dc.col[x].color.blue >> 8;
+
+	return 0;
+}
+
+int
 xsetcolorname(int x, const char *name)
 {
 	Color ncolor;
@@ -1440,17 +1453,17 @@ xsettitle(char *p)
 void
 delete_image(ImageList *im)
 {
-	dprintf("deleting im@%x\n", im);
+	dprintf("deleting im@%p\n", (void *)im);
 	if (im->prev) {
-		dprintf("im->prev->next = im@%x\n", im->next);
+		dprintf("im->prev->next = im@%p\n", (void *)im->next);
 		im->prev->next = im->next;
 	} else {
-		dprintf("term.images = im@%x\n", im->next);
+		dprintf("term.images = im@%p\n", (void *)im->next);
 		term.images = im->next;
 	}
 
 	if (im->next) {
-		dprintf("im->next->prev = im@%x\n", im->prev);
+		dprintf("im->next->prev = im@%p\n", (void *)im->prev);
 		im->next->prev = im->prev;
 	}
 
@@ -1507,48 +1520,42 @@ xdrawline(Line line, int x1, int y1, int x2)
 void
 xfinishdraw(void)
 {
-	ImageList *im;
-	int x, y;
-	int n = 0;
-	int nlimit = 256;
-	XRectangle *rects = NULL;
-	XGCValues gcvalues;
-	GC gc;
-
-	/* dprintf("term row=%i col=%i ocx=%i ocy=%i scr=%i\n", term.row, term.col, term.ocx, term.ocy, term.scr); */
-	/* dprintf("cursor x y %i %i\n", term.c.x, term.c.y); */
-
-	XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, 0, win.w,
-			win.h, 0, 0);
+	ImageList *im, *next;
+	int sx, sy, sw, sh, dx, dy, rows;
 
 	XSetForeground(xw.dpy, dc.gc,
 			dc.col[IS_SET(MODE_REVERSE)?
 				defaultfg : defaultbg].pixel);
 
-
-	for (im = term.images; im; im = im->next) {
-		if (term.images == NULL) {
-			/* last image was deleted, bail out */
-			break;
-		}
+	/*
+	 * Sixels are blitted into the backing pixmap *before* it is pushed to
+	 * the window.  The old code pushed first and blitted afterwards, so
+	 * every image only became visible on the following frame and flickered
+	 * away again whenever the line under it was marked dirty.
+	 */
+	for (im = term.images; im; im = next) {
+		next = im->next;
 
 		if (im->should_delete) {
 			delete_image(im);
-
-			/* prevent the next iteration from accessing an invalid
-			   image pointer */
-			im = term.images;
-			if (im == NULL) {
-				break;
-			} else {
-				continue;
-			}
+			continue;
 		}
 
-		/* dprintf("im@0x%08x: x=%i y=%i\n", im, im->x, im->y); */
+		/*
+		 * Skip anything scrolled out of the viewport.  Without this we
+		 * re-blit the entire scrollback (potentially hundreds of
+		 * montages after an `lsix` run) on every single frame.
+		 */
+		rows = (im->height + win.ch - 1) / win.ch;
+		if (im->y + rows <= 0 || im->y >= term.row)
+			continue;
 
 		if (!im->pixmap) {
-			im->pixmap = (void *)XCreatePixmap(xw.dpy, xw.win, im->width, im->height, DefaultDepth(xw.dpy, xw.scr));
+			if (!im->pixels)
+				continue;
+			im->pixmap = (void *)XCreatePixmap(xw.dpy, xw.win,
+					im->width, im->height,
+					DefaultDepth(xw.dpy, xw.scr));
 			XImage ximage = {
 				.format = ZPixmap,
 				.data = (char *)im->pixels,
@@ -1563,23 +1570,34 @@ xfinishdraw(void)
 				.bitmap_pad = 32,
 				.depth = 24
 			};
-			XPutImage(xw.dpy, (Drawable)im->pixmap, dc.gc, &ximage, 0, 0, 0, 0, im->width, im->height);
+			XPutImage(xw.dpy, (Drawable)im->pixmap, dc.gc, &ximage,
+					0, 0, 0, 0, im->width, im->height);
 			free(im->pixels);
 			im->pixels = NULL;
 		}
 
-		n = 0;
-		memset(&gcvalues, 0, sizeof(gcvalues));
-		gc = XCreateGC(xw.dpy, xw.win, 0, &gcvalues);
+		/* clip to the text area so images never bleed over the border */
+		sx = 0;
+		sy = (im->y < 0) ? -im->y * win.ch : 0;
+		dx = borderpx + im->x * win.cw;
+		dy = borderpx + MAX(im->y, 0) * win.ch;
 
-		XCopyArea(xw.dpy, (Drawable)im->pixmap, xw.buf, gc, 0, 0, im->width, im->height, borderpx + im->x * win.cw, borderpx + im->y * win.ch);
-		XFreeGC(xw.dpy, gc);
+		sw = MIN(im->width, (term.col - im->x) * win.cw);
+		sh = MIN(im->height - sy, (term.row - MAX(im->y, 0)) * win.ch);
+		if (sw <= 0 || sh <= 0)
+			continue;
 
+		/*
+		 * dc.gc is created once with graphics_exposures=False.  The old
+		 * code built and destroyed a fresh GC per image per frame --
+		 * two X round trips each, plus a GraphicsExpose storm because
+		 * the default GC has exposures enabled.
+		 */
+		XCopyArea(xw.dpy, (Drawable)im->pixmap, xw.buf, dc.gc,
+				sx, sy, sw, sh, dx, dy);
 	}
 
-	free(rects);
-
-	drawregion(0, 0, term.col, term.row);
+	XCopyArea(xw.dpy, xw.buf, xw.win, dc.gc, 0, 0, win.w, win.h, 0, 0);
 }
 
 void

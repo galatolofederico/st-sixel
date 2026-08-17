@@ -21,8 +21,30 @@ static char *shell = "/bin/sh";
 char *utmp = NULL;
 char *stty_args = "stty raw pass8 nl -echo -iexten -cstopb 38400";
 
-/* identification sequence returned in DA and DECID */
-char *vtiden = "\033[?6c";
+/*
+ * identification sequence returned in DA and DECID
+ *
+ * 62 = VT220, 4 = sixel graphics, 22 = ANSI colour.  The "4" is what makes
+ * sixel-aware programs (lsix, img2sixel, chafa -f sixel, timg ...) believe
+ * us; the old "\033[?6c" claimed to be a plain VT102 and made every one of
+ * them bail out with "your terminal does not support sixel".
+ */
+char *vtiden = "\033[?62;4;22c";
+
+/*
+ * sixel graphics
+ *
+ * sixelcolorregisters: number of colour registers we report through
+ *   XTSMGRAPHICS (CSI ? 1 ; ... S) and accept.  Programs use this to decide
+ *   how hard to quantise: 16 gives poster-like garbage, 1024 makes
+ *   ImageMagick crawl.  256 is the sweet spot.  Hard limit is
+ *   DECSIXEL_PALETTE_MAX from sixel.h.
+ * sixelmaxdistance: how far (in lines) an image may scroll out of the
+ *   viewport before its pixmap is released.  There is no point keeping
+ *   images further away than the scrollback (HISTSIZE) can reach.
+ */
+int sixelcolorregisters = 256;
+int sixelmaxdistance = HISTSIZE + 64;
 
 /* Kerning / character bounding-box multipliers */
 static float cwscale = 1.0;
