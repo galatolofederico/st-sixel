@@ -5,7 +5,13 @@
  *
  * font: see http://freedesktop.org/software/fontconfig/fontconfig-user.html
  */
-static char *font = "DejaVuSansMono Nerd Font:style=Book:size=12";
+/* static char *font = "DejaVuSansMono Nerd Font:style=Book:size=12"; */
+/* static char *font = "Terminus:size=10"; */
+/* 
+ * Note: imho adding a custom font to a patch is a bad idea. For example, I don't have any, and everything works poorly. I left the default font and colors from the st. It makes more sense.
+ */
+
+static char *font = "Liberation Mono:pixelsize=12:antialias=true:autohint=true";
 
 static int borderpx = 2;
 
@@ -21,8 +27,30 @@ static char *shell = "/bin/sh";
 char *utmp = NULL;
 char *stty_args = "stty raw pass8 nl -echo -iexten -cstopb 38400";
 
-/* identification sequence returned in DA and DECID */
-char *vtiden = "\033[?6c";
+/*
+ * identification sequence returned in DA and DECID
+ *
+ * 62 = VT220, 4 = sixel graphics, 22 = ANSI colour.  The "4" is what makes
+ * sixel-aware programs (lsix, img2sixel, chafa -f sixel, timg ...) believe
+ * us; the old "\033[?6c" claimed to be a plain VT102 and made every one of
+ * them bail out with "your terminal does not support sixel".
+ */
+char *vtiden = "\033[?62;4;22c";
+
+/*
+ * sixel graphics
+ *
+ * sixelcolorregisters: number of colour registers we report through
+ *   XTSMGRAPHICS (CSI ? 1 ; ... S) and accept.  Programs use this to decide
+ *   how hard to quantise: 16 gives poster-like garbage, 1024 makes
+ *   ImageMagick crawl.  256 is the sweet spot.  Hard limit is
+ *   DECSIXEL_PALETTE_MAX from sixel.h.
+ * sixelmaxdistance: how far (in lines) an image may scroll out of the
+ *   viewport before its pixmap is released.  There is no point keeping
+ *   images further away than the scrollback (HISTSIZE) can reach.
+ */
+int sixelcolorregisters = 256;
+int sixelmaxdistance = HISTSIZE + 64;
 
 /* Kerning / character bounding-box multipliers */
 static float cwscale = 1.0;
@@ -85,30 +113,34 @@ unsigned int tabspaces = 8;
 
 /* Terminal colors (16 first used in escape sequence) */
 static const char *colorname[] = {
-	"#282828", /* hard contrast: #1d2021 / soft contrast: #32302f */
-	"#cc241d",
-	"#98971a",
-	"#d79921",
-	"#458588",
-	"#b16286",
-	"#689d6a",
-	"#a89984",
-	"#928374",
-	"#fb4934",
-	"#b8bb26",
-	"#fabd2f",
-	"#83a598",
-	"#d3869b",
-	"#8ec07c",
-	"#ebdbb2",
+	/* 8 normal colors */
+	"black",
+	"red3",
+	"green3",
+	"yellow3",
+	"blue2",
+	"magenta3",
+	"cyan3",
+	"gray90",
+
+	/* 8 bright colors */
+	"gray50",
+	"red",
+	"green",
+	"yellow",
+	"#5c5cff",
+	"magenta",
+	"cyan",
+	"white",
 
 	[255] = 0,
 
 	/* more colors can be added after 255 to use with DefaultXX */
-	"#ff3300",
-    "#00ccff",
+	"#cccccc",
+	"#555555",
+	"gray90", /* default foreground colour */
+	"black", /* default background colour */
 };
-
 
 /*
  * Default colors (colorname index)

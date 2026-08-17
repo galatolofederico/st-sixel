@@ -286,6 +286,8 @@ extern char *termname;
 extern unsigned int tabspaces;
 extern unsigned int defaultfg;
 extern unsigned int defaultbg;
+extern int sixelcolorregisters;
+extern int sixelmaxdistance;
 extern MouseKey mkeys[];
 extern DC dc;
 extern XWindow xw;
